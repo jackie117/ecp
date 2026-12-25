@@ -71,21 +71,26 @@ jobs:
           # PR #75 起）：v1 暂不接编译器缓存（首建必冷 + 缓存步骤的路径条件在无法本地预验的
           # 新平台上风险最大，launcher 置空直编；后续按需补 ccache+brew）。macos-latest =
           # Apple Silicon arm64 runner（公共仓 macOS 分钟免费）；Apple clang 即 clang/clang++。
+          # 2026-12-25 新增 ctest_prefix：按平台注入 ctest 的前缀命令——ubuntu=xvfb-run -a（在没有显示器的 runner 上
+          # 提供虚拟 X 显示，理由见 test_serial 注释），macOS=空串；Windows 的 ctest 步骤独立，不引用该字段。
           - os: ubuntu-latest
             compiler_name: gcc
             c_compiler: gcc
             cpp_compiler: g++
             compiler_launcher: ccache
+            ctest_prefix: xvfb-run -a
           - os: ubuntu-latest
             compiler_name: clang
             c_compiler: clang
             cpp_compiler: clang++
             compiler_launcher: ccache
+            ctest_prefix: xvfb-run -a
           - os: macos-latest
             compiler_name: appleclang
             c_compiler: clang
             cpp_compiler: clang++
             compiler_launcher: ''
+            ctest_prefix: ''
           - os: windows-latest
             compiler_name: msvc
             c_compiler: cl
@@ -167,6 +172,28 @@ jobs:
           restore-keys: |
             ${{ matrix.os }}-${{ matrix.compiler_name }}-sccache-
 
+      - name: install_linux_display_deps
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+        shell: bash
+        # 2026-12-25 新增：ubuntu runner 镜像上没有 X11 / OpenGL / ALSA 的开发包，CMake 探测不到时只在配置输出里
+        # 提示，并把对应的平台后端（X11 窗口与输入、OpenGL、ALSA 音频）排除出构建——这些后端此前在 Linux 作业上
+        # 没有被编译和测试。本步骤补齐依赖，让它们与其余平台一样进入构建和测试。
+        # 构建期包：libx11-dev（X11 开发头文件与库）、libglx-dev 与 libgl-dev（GLX 头文件、GL 头文件与 libGL）、
+        # libasound2-dev（ALSA）。
+        # 运行期包：xvfb（虚拟 X 显示服务器与 xvfb-run 脚本）、xauth（xvfb-run 生成显示的授权文件时调用）、
+        # libglx-mesa0 与 libgl1-mesa-dri（Mesa 的 GLX 与软件光栅器，无 GPU 的 runner 上由它提供 OpenGL 上下文）、
+        # mesa-utils（glxinfo，供下一步 show_gl_info 使用）。
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libglx-dev libgl-dev libasound2-dev xvfb xauth libglx-mesa0 libgl1-mesa-dri mesa-utils
+
+      - name: show_gl_info
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+        shell: bash
+        # 2026-12-25 新增：在虚拟显示下执行 glxinfo -B，把 OpenGL 渲染器名称与版本写进日志备查——
+        # OpenGL 相关用例在软件渲染上出问题时，不必再猜 runner 用的是哪个渲染器、支持到哪个 GL 版本。
+        run: xvfb-run -a glxinfo -B
+
       - name: configure_cmake
         # launcher 注入编译器缓存（ccache/sccache 按矩阵），不替换编译器路径、对 CMakeLists 零侵入；
         # 缓存 miss 时代码路径与无 launcher 时完全一致，只是慢。
@@ -231,8 +258,13 @@ jobs:
         working-directory: ${{ steps.paths.outputs.build_output_dir }}
         # 串行段：timing 敏感的 threading 同步原语用例（serial 标签）在 CPU 争用下易 flaky，单独串行执行。
         # --no-tests=error 防止 serial 标签失效后本段静默变空。
+        # 2026-12-25：命令开头的 ${{ matrix.ctest_prefix }} 是矩阵字段注入的前缀。Linux 上有依赖 X 显示连接的用例
+        # （OpenGL 设备级用例要经 GLX 创建上下文，没有可连接的显示时会跳过而不是失败），而 runner 没有显示器，
+        # 所以 ubuntu 条目的前缀是 xvfb-run -a（-a：自动选一个空闲的显示号），整段 ctest 在虚拟显示下执行；
+        # macOS 不需要，前缀为空串。前缀放在矩阵字段里，非 Windows 的两段共用同一套步骤，不必另拆 Linux 专用步骤；
+        # ctest 的参数没有变化。
         run: >
-          ctest --build-config Release
+          ${{ matrix.ctest_prefix }} ctest --build-config Release
           --timeout 600
           --output-on-failure
           --no-tests=error
@@ -246,8 +278,10 @@ jobs:
         # nightly 标签，PR 路径排除、由 ec_ci_nightly.yml 每日全量回归。
         # -LE 的值是 ctest 的 label 正则（OR 语义）："serial|nightly" = 排除带 serial 或 nightly 任一标签的用例；
         # 引擎 gtest 套件不带标签，排除后本段仍非空，--no-tests=error 兜底不变。
+        # 2026-12-25：同 test_serial——前缀经矩阵字段 matrix.ctest_prefix 注入（ubuntu=xvfb-run -a，macOS=空串），
+        # 在虚拟显示下执行；ctest 的参数没有变化。
         run: >
-          ctest --build-config Release
+          ${{ matrix.ctest_prefix }} ctest --build-config Release
           --timeout 600
           --output-on-failure
           --no-tests=error

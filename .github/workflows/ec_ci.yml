@@ -262,7 +262,8 @@ jobs:
         # 互相抢占），所以串行段在三个平台上都会多出这一批。
         # --no-tests=error 防止 serial 标签失效后本段静默变空。
         # 2026-12-25：命令开头的 ${{ matrix.ctest_prefix }} 是矩阵字段注入的前缀。Linux 上有依赖 X 显示连接的用例
-        # （OpenGL 设备级用例要经 GLX 创建上下文，没有可连接的显示时会跳过而不是失败），而 runner 没有显示器，
+        # （并行段里的 OpenGL 设备级用例要经 GLX 创建上下文，没有可连接的显示时会跳过而不是失败；串行段里的
+        # 剪贴板用例同样要连显示），而 runner 没有显示器，
         # 所以 ubuntu 条目的前缀是 xvfb-run -a -s "-screen 0 1280x1024x24 -noreset"（-a：自动选一个空闲的显示号），
         # 整段 ctest 在虚拟显示下执行；macOS 不需要，前缀为空串。前缀放在矩阵字段里，非 Windows 的两段共用同一套
         # 步骤，不必另拆 Linux 专用步骤；ctest 的参数没有变化。
@@ -283,7 +284,7 @@ jobs:
         # 测试分级（2026-11 起）：反复完整构建同一个库的 loglib 嵌套构建型用例（约占本段 90% CPU）已统一打
         # nightly 标签，PR 路径排除、由 ec_ci_nightly.yml 每日全量回归。
         # -LE 的值是 ctest 的 label 正则（OR 语义）："serial|nightly" = 排除带 serial 或 nightly 任一标签的用例；
-        # 引擎 gtest 套件里只有访问剪贴板的那个套件带 serial 标签（在串行段执行），其余不带标签，排除后本段
+        # 引擎 gtest 套件里，访问剪贴板的那个套件也带 serial 标签（在串行段执行），其余不带标签，排除后本段
         # 仍非空，--no-tests=error 的保护不变。
         # 2026-12-25：同 test_serial——前缀经矩阵字段 matrix.ctest_prefix 注入（ubuntu 带虚拟显示，macOS=空串），
         # 在虚拟显示下执行；ctest 的参数没有变化。

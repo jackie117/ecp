@@ -35,16 +35,20 @@ jobs:
           # 矩阵与 ec_ci.yml 保持一致（gcc/clang/msvc 三平台单条目、无分片），夜间全量不缩减覆盖面。
           # compiler_launcher 按平台注入编译器缓存工具：ubuntu=ccache，Windows/MSVC=sccache
           # （ccache 对 cl.exe 支持不完整），经 CMAKE_*_COMPILER_LAUNCHER 生效，CMakeLists 零改动。
+          # 2026-12-25 新增 ctest_prefix：ubuntu 条目注入 xvfb-run -a -s "-screen 0 1280x1024x24 -noreset"，ctest 在
+          # 虚拟显示下执行（同 ec_ci.yml，理由见 test_serial_full 注释）；Windows 的 ctest 步骤独立，不引用该字段。
           - os: ubuntu-latest
             compiler_name: gcc
             c_compiler: gcc
             cpp_compiler: g++
             compiler_launcher: ccache
+            ctest_prefix: 'xvfb-run -a -s "-screen 0 1280x1024x24 -noreset"'
           - os: ubuntu-latest
             compiler_name: clang
             c_compiler: clang
             cpp_compiler: clang++
             compiler_launcher: ccache
+            ctest_prefix: 'xvfb-run -a -s "-screen 0 1280x1024x24 -noreset"'
           - os: windows-latest
             compiler_name: msvc
             c_compiler: cl
@@ -123,6 +127,28 @@ jobs:
           restore-keys: |
             ${{ matrix.os }}-${{ matrix.compiler_name }}-sccache-
 
+      - name: install_linux_display_deps
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+        shell: bash
+        # 2026-12-25 新增（同 ec_ci.yml）：ubuntu runner 镜像上没有 X11 / OpenGL / ALSA 的开发包，CMake 探测不到时
+        # 只在配置输出里提示，并把对应的平台后端（X11 窗口与输入、OpenGL、ALSA 音频）排除出构建——这些后端此前
+        # 在 Linux 作业上没有被编译和测试。本步骤补齐依赖，让它们与其余平台一样进入构建和测试。
+        # 构建期包：libx11-dev（X11 开发头文件与库）、libglx-dev 与 libgl-dev（GLX 头文件、GL 头文件与 libGL）、
+        # libasound2-dev（ALSA）。
+        # 运行期包：xvfb（虚拟 X 显示服务器与 xvfb-run 脚本）、xauth（xvfb-run 生成显示的授权文件时调用）、
+        # libglx-mesa0 与 libgl1-mesa-dri（Mesa 的 GLX 与软件光栅器，无 GPU 的 runner 上由它提供 OpenGL 上下文）、
+        # mesa-utils（glxinfo，供下一步 show_gl_info 使用）。
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libglx-dev libgl-dev libasound2-dev xvfb xauth libglx-mesa0 libgl1-mesa-dri mesa-utils
+
+      - name: show_gl_info
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+        shell: bash
+        # 2026-12-25 新增（同 ec_ci.yml）：在虚拟显示下执行 glxinfo -B，把 OpenGL 渲染器名称与版本写进日志备查——
+        # OpenGL 相关用例在软件渲染上出问题时，不必再猜 runner 用的是哪个渲染器、支持到哪个 GL 版本。
+        run: xvfb-run -a glxinfo -B
+
       - name: configure_cmake
         # 同 ec_ci.yml：launcher 注入编译器缓存（ccache/sccache 按矩阵），不替换编译器路径、零侵入；
         # 统一 Ninja 生成器（VS 生成器忽略 COMPILER_LAUNCHER，sccache 零介入——实测
@@ -184,10 +210,18 @@ jobs:
       - name: test_serial_full
         if: ${{ matrix.os != 'windows-latest' }}
         working-directory: ${{ steps.paths.outputs.build_output_dir }}
-        # 夜间全量的串行段：serial 标签用例依赖独占调度时序（同 ec_ci.yml 串行段语义），
+        # 夜间全量的串行段：serial 标签用例依赖独占调度时序或独占共享资源（同 ec_ci.yml 串行段语义），
         # 即使夜跑也不并行争用，避免时序误红淹没真回归信号。
+        # 2026-12-25：命令开头的 ${{ matrix.ctest_prefix }} 是矩阵字段注入的前缀。Linux 上有依赖 X 显示连接的用例
+        # （并行段里的 OpenGL 设备级用例要经 GLX 创建上下文，没有可连接的显示时会跳过而不是失败；串行段里的
+        # 剪贴板用例同样要连显示），而 runner 没有显示器，
+        # 所以 ubuntu 条目的前缀是 xvfb-run -a -s "-screen 0 1280x1024x24 -noreset"（-a：自动选一个空闲的显示号），
+        # 整段 ctest 在虚拟显示下执行。前缀放在矩阵字段里，非 Windows 的两段共用同一套步骤，不必另拆 Linux 专用
+        # 步骤；ctest 的参数没有变化。
+        # 2026-12-26：-noreset 不能省，理由同 ec_ci.yml 的 test_serial 注释（Xvfb 默认在最后一个客户端断开时复位，
+        # 复位窗口里的新连接被丢弃）。
         run: >
-          ctest --build-config Release
+          ${{ matrix.ctest_prefix }} ctest --build-config Release
           --timeout 600
           --output-on-failure
           --no-tests=error
@@ -197,8 +231,10 @@ jobs:
         if: ${{ matrix.os != 'windows-latest' }}
         working-directory: ${{ steps.paths.outputs.build_output_dir }}
         # 夜间全量的并行段：其余全部（含 nightly 标签的 loglib 嵌套构建型用例）4 路并行。
+        # 2026-12-25：同 test_serial_full——前缀经矩阵字段 matrix.ctest_prefix 注入（ubuntu 带虚拟显示），
+        # 在虚拟显示下执行；ctest 的参数没有变化。
         run: >
-          ctest --build-config Release
+          ${{ matrix.ctest_prefix }} ctest --build-config Release
           --timeout 600
           --output-on-failure
           --no-tests=error
@@ -252,6 +288,6 @@ jobs:
             echo
             echo "- Source ref: \`${SOURCE_REF}\`"
             echo "- Matrix: \`${{ matrix.os }} / ${{ matrix.compiler_name }} / Release\`"
-            echo "- 全量 ctest（无 -L/-LE 排除；Windows 仅保留 pattern_formatter 挂起排除）"
+            echo "- ctest 分两段：串行段 \`-L \"serial\"\` + 并行段 \`-LE \"serial\" --parallel 4\`（不排除 nightly 标签；Windows 仅保留 pattern_formatter 挂起排除）"
             echo "- The private ec source exists only in this temporary runner workspace."
           } >> "${GITHUB_STEP_SUMMARY}"

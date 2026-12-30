@@ -351,3 +351,89 @@ jobs:
             echo "- Matrix: \`${{ matrix.os }} / ${{ matrix.compiler_name }} / Release\`"
             echo "- The private ec source exists only in this temporary runner workspace."
           } >> "${GITHUB_STEP_SUMMARY}"
+
+  build_wasm:
+    needs: prepare
+    name: build (wasm, Release, emscripten)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Emscripten SDK 版本固定为 emsdk 仓库的同名标签；升级时只改这一个值。
+      EMSDK_VERSION: "7.0.0"
+      EMSDK_DIR: ${{ github.workspace }}/emsdk
+    steps:
+      - name: checkout_private_ec
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          repository: jackie117/ec
+          ref: ${{ needs.prepare.outputs.private_ref }}
+          ssh-key: ${{ secrets.EC_DEPLOY_KEY }}
+          path: ec
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: install_cmake
+        uses: lukka/get-cmake@bb2faa721a800324b726fec00f7c1ff7641964d1 # v4.2.0
+        with:
+          cmakeVersion: "~4.2.0"
+
+      - name: install_emsdk
+        shell: bash
+        # 按版本标签取 emsdk，安装并激活同一版本的 SDK；PATH 只加 emscripten 一项，
+        # emcc 按 SDK 目录里的配置找到 clang 与 node。每次运行重新安装，不缓存 SDK。
+        run: |
+          git clone --depth 1 --branch "${EMSDK_VERSION}" https://github.com/emscripten-core/emsdk.git "${EMSDK_DIR}"
+          "${EMSDK_DIR}/emsdk" install "${EMSDK_VERSION}"
+          "${EMSDK_DIR}/emsdk" activate "${EMSDK_VERSION}"
+          echo "${EMSDK_DIR}/upstream/emscripten" >> "${GITHUB_PATH}"
+
+      - name: configure_cmake
+        # emcmake 负责注入 Emscripten 工具链文件，其余与原生作业一致（Ninja、Release、独立构建目录）。
+        # 该目标不构建测试树，所以不传测试开关。
+        run: >
+          emcmake cmake -G Ninja
+          -B "${{ github.workspace }}/build-wasm"
+          -DCMAKE_BUILD_TYPE=Release
+          -S "${{ github.workspace }}/ec"
+
+      - name: build
+        run: cmake --build "${{ github.workspace }}/build-wasm" --config Release
+
+      - name: report_wasm_sizes
+        shell: bash
+        # 各类型产物的文件数与总字节数写进步骤摘要，不列文件名。一个 .wasm 都没有按失败处理，
+        # 防止配置或构建空转却显示通过。
+        run: |
+          build_dir="${{ github.workspace }}/build-wasm"
+          wasm_count=$(find "${build_dir}" -type f -name '*.wasm' | wc -l)
+          if [[ "${wasm_count}" -eq 0 ]]; then
+            echo "No .wasm file was produced under ${build_dir}." >&2
+            exit 1
+          fi
+          {
+            echo "### WebAssembly artifact sizes"
+            echo
+            echo "| Type | Files | Bytes |"
+            echo "| --- | ---: | ---: |"
+            for ext in wasm js data; do
+              count=$(find "${build_dir}" -type f -name "*.${ext}" | wc -l)
+              total=$(find "${build_dir}" -type f -name "*.${ext}" -printf '%s\n' | awk '{ s += $1 } END { printf "%d", s }')
+              echo "| .${ext} | ${count} | ${total} |"
+            done
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: summarize_public_result
+        if: ${{ always() }}
+        shell: bash
+        env:
+          PRIVATE_REF: ${{ needs.prepare.outputs.private_ref }}
+          SOURCE_LABEL: ${{ needs.prepare.outputs.source_label }}
+        run: |
+          {
+            echo "### EC public CI"
+            echo
+            echo "- Source label: \`${SOURCE_LABEL}\`"
+            echo "- Private ref: \`${PRIVATE_REF}\`"
+            echo "- Target: \`wasm / emscripten / Release\`"
+            echo "- The private ec source exists only in this temporary runner workspace."
+          } >> "${GITHUB_STEP_SUMMARY}"
